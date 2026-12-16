@@ -1,18 +1,35 @@
-"""ISS ground displacement and orbital speed from photos of the Earth (Astro Pi).
+"""ISS orbital speed from photos of the Earth (Astro Pi).
 
-Each new photo is compared with the previous one in a single pass that gives
-both quantities for that pair:
+Camera model. A matched feature at image offset (x, y) from the centre is seen
+along the ray (x / f, y / f, 1) of a pinhole camera with focal length f, after
+correcting the lens's radial distortion: with q the offset in units of the
+half-diagonal, the corrected offset is q (1 + k1 |q|^2). The camera is not
+assumed to look straight down: it is turned by two tilt angles from the local
+vertical. Each ray is followed until it hits a spherical Earth, which also
+accounts for the Earth's curvature towards the edges of the picture.
 
-Displacement (pinhole camera pointing straight down):
-    GSD = h * w_sensor / (f * N_px)        metres of ground per pixel
-    d   = |movement of the image centre| * GSD
-    The movement is a least-squares similarity transform (rotation + zoom +
-    translation) fitted by RANSAC to SIFT matches.
+Self-calibration from the photos. Seen from the ISS, which keeps the same
+attitude to the ground, the Earth between two photos turns as one rigid
+rotation about its centre. For a guess of (tilt_x, tilt_y, k1), every pair's
+ground points are fitted with the best rotation (Kabsch, by SVD); the guess is
+scored by how far the rotated points land from where they were actually seen,
+in pixels. The guess with the smallest error (Nelder-Mead search) is the
+camera's real tilt and distortion. A tilt of a few degrees changes the ground
+scale by a few percent, and a straight-down formula misses exactly that.
 
-Speed. Velocity is the derivative of position, v = dx/dt. Chaining the pair
-steps gives position x(t); the speed is its least-squares slope, which uses
-every timestamp once instead of differencing noisy pairs:
+Displacement. With the calibrated camera, each pair's rotation moves the
+ground point that was below the ISS through an angle phi; the ground distance
+is d = R phi.
+
+Speed. Velocity is the derivative of position, v = dx/dt. Each photo is
+matched with up to MAX_GAP photos before it, so every photo gets several
+displacement measurements, the longer ones with a smaller relative error.
+The positions x_i of all photos are the weighted least-squares solution of
+    x_j - x_i = s_ij        (one equation per matched pair, weight = inliers)
+and the speed is the least-squares slope of x against t:
     V = sum((t - t_mean)(x - x_mean)) / sum((t - t_mean)^2)
+Photo times come from the camera's EXIF capture time when every photo has
+one, otherwise from the clock just before each photo is taken.
 
 The camera sees the ground move relative to the ISS, but the ground turns east
 at u = omega_E R cos(lat). With inclination i the track's angle to east obeys
@@ -30,7 +47,7 @@ No printing, no logging. Python 3.13.
 
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
-from math import cos, hypot, radians, sqrt
+from math import atan2, cos, hypot, radians, sin, sqrt
 from pathlib import Path
 from statistics import median
 from time import monotonic, sleep
@@ -61,14 +78,20 @@ DARK_LEVEL = 25            # mean grey level below this = night, skip
 N_FEATURES = 1500
 RATIO = 0.75               # Lowe ratio test
 STATIC_PX = 3.0            # matches that move less than this are ISS hardware
-RANSAC_PX = 1.5            # inlier threshold, decoded pixels
+RANSAC_PX = 2.0            # false-match removal (homography RANSAC), decoded px
+FIT_PX = 1.5               # largest reprojection error kept after calibration, decoded px
 MIN_INLIERS = 15
-MAX_ZOOM_ERROR = 0.05      # fitted zoom must be within 5 % of 1
+MAX_GAP = 3                # match each photo with up to 3 photos before it
 OUTLIER_K = 3.0            # pairs further than 3 robust sigmas are dropped
+
+# Camera self-calibration
+MAX_TILT_DEG = 25.0        # search limit for each tilt angle from straight down
+MAX_K1 = 0.3               # search limit for lens distortion
+CAL_POINTS = 200           # matches per pair used while calibrating (for speed)
 
 # libjpeg decodes straight to the smaller size (DCT scaling): much faster than
 # decoding 12 MP and resizing. EXIF rotation is ignored so the image width is
-# always the sensor width the GSD formula assumes.
+# always the sensor width the camera model assumes.
 _READ = {1: cv2.IMREAD_GRAYSCALE,
          2: cv2.IMREAD_REDUCED_GRAYSCALE_2,
          4: cv2.IMREAD_REDUCED_GRAYSCALE_4,
@@ -77,7 +100,8 @@ _READ = {1: cv2.IMREAD_GRAYSCALE,
 _detector = cv2.SIFT_create(nfeatures=N_FEATURES)
 _matcher = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 4}, {"checks": 64})
 
-type Frame = tuple[str | Path, float, float, float | None]  # photo, time s, altitude m, latitude rad
+# photo, clock time s, EXIF time s (or None), altitude m, latitude rad (or None)
+type Frame = tuple[str | Path, float, float | None, float, float | None]
 
 
 class Features(NamedTuple):
@@ -87,14 +111,16 @@ class Features(NamedTuple):
     centre: tuple          # decoded image centre (x, y)
 
 
-# ---------------------------------------------------------------------------
-# Displacement
-# ---------------------------------------------------------------------------
-def gsd(width_px: int, altitude_m: float = ALTITUDE_M) -> float:
-    """Metres of ground covered by one pixel of an image width_px wide."""
-    return altitude_m * SENSOR_WIDTH_MM / (FOCAL_LENGTH_MM * width_px)
+class Shot(NamedTuple):
+    clock: float           # monotonic time just before the photo, s
+    exif: float | None     # camera capture time, s
+    altitude: float        # m
+    latitude: float | None  # rad
 
 
+# ---------------------------------------------------------------------------
+# Matching
+# ---------------------------------------------------------------------------
 def features(path) -> Features | None:
     """Keypoints of one photo, or None if it is unreadable, dark or bare."""
     img = cv2.imread(str(path), _READ)
@@ -107,8 +133,10 @@ def features(path) -> Features | None:
     return Features(cv2.KeyPoint_convert(kp), des, w, ((w - 1) / 2, (h - 1) / 2))
 
 
-def shift_px(a: Features, b: Features) -> float | None:
-    """How far the image centre moved from a to b, in decoded pixels."""
+def match(a: Features, b: Features) -> tuple[np.ndarray, np.ndarray] | None:
+    """Matched ground points of a and b (decoded pixels), or None. False
+    matches and still ISS hardware are removed. A homography is used because
+    a tilted camera sees the ground in perspective, not as a flat shift."""
     pairs = _matcher.knnMatch(a.des, b.des, k=2)
     good = [p[0] for p in pairs
             if len(p) == 2 and p[0].distance < RATIO * p[1].distance]
@@ -122,17 +150,151 @@ def shift_px(a: Features, b: Features) -> float | None:
     if len(src) < MIN_INLIERS:
         return None
 
-    m, inliers = cv2.estimateAffinePartial2D(
-        src, dst, method=cv2.RANSAC, ransacReprojThreshold=RANSAC_PX,
-        maxIters=2000, confidence=0.999, refineIters=10)
-    if m is None or int(inliers.sum()) < MIN_INLIERS:
+    _, inliers = cv2.findHomography(src, dst, cv2.RANSAC, RANSAC_PX,
+                                    maxIters=2000, confidence=0.999)
+    if inliers is None or int(inliers.sum()) < MIN_INLIERS:
         return None
-    if abs(sqrt(abs(np.linalg.det(m[:, :2]))) - 1) > MAX_ZOOM_ERROR:
-        return None
+    keep = inliers.ravel().astype(bool)
+    return src[keep].astype(np.float64), dst[keep].astype(np.float64)
 
-    cx, cy = a.centre
-    return hypot(m[0, 0] * cx + m[0, 1] * cy + m[0, 2] - cx,
-                 m[1, 0] * cx + m[1, 1] * cy + m[1, 2] - cy)
+
+# ---------------------------------------------------------------------------
+# Camera geometry. Lengths in Earth radii; the Earth's centre is the origin
+# and the ISS is at (0, 0, top) with top = (R + h) / R. Image offsets q are in
+# half-diagonals; scale = half-diagonal / focal length (tan of the corner angle).
+# p = (tilt_x, tilt_y, k1).
+# ---------------------------------------------------------------------------
+_DOWN = np.diag([1.0, -1.0, -1.0])     # camera z (view) axis pointing straight down
+
+
+def _attitude(tilt_x: float, tilt_y: float) -> np.ndarray:
+    """Rotation from camera axes to local axes (z up)."""
+    cx, sx, cy, sy = cos(tilt_x), sin(tilt_x), cos(tilt_y), sin(tilt_y)
+    rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
+    ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+    return _DOWN @ rx @ ry
+
+
+def _to_ground(q, p, top, scale):
+    """Ground points seen at image offsets q, and which rays hit the Earth."""
+    tx, ty, k1 = p
+    r = q * (1 + k1 * (q * q).sum(1, keepdims=True)) * scale
+    d = np.column_stack([r, np.ones(len(r))]) @ _attitude(tx, ty).T
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    b = d[:, 2] * top
+    disc = b * b - (top * top - 1)
+    g = d * (-b - np.sqrt(np.maximum(disc, 0.0)))[:, None]
+    g[:, 2] += top
+    return g, disc > 0
+
+
+def _to_image(g, p, top, scale):
+    """Image offsets at which ground points g are seen."""
+    tx, ty, k1 = p
+    w = g.copy()
+    w[:, 2] -= top
+    c = w @ _attitude(tx, ty)
+    u = c[:, :2] / c[:, 2:3] / scale
+    q = u
+    for _ in range(8):                         # undo the distortion correction
+        q = u / (1 + k1 * (q * q).sum(1, keepdims=True))
+    return q
+
+
+def _rotations(a, b, w, starts):
+    """Best rotation b = R a for each pair (Kabsch), all pairs at once."""
+    h = np.add.reduceat((a * w[:, None])[:, :, None] * b[:, None, :], starts)
+    u, _, vt = np.linalg.svd(h)
+    v, ut = vt.transpose(0, 2, 1), u.transpose(0, 2, 1)
+    fix = np.ones((len(h), 3))
+    fix[:, 2] = np.sign(np.linalg.det(v @ ut))  # a rotation, never a mirror
+    return (v * fix[:, None, :]) @ ut
+
+
+def _errors(p, src, dst, top, starts, idx, scale):
+    """Rotation of each pair, and each match's squared reprojection error."""
+    a, ok_a = _to_ground(src, p, top, scale)
+    b, ok_b = _to_ground(dst, p, top, scale)
+    ok = ok_a & ok_b
+    rot = _rotations(a, b, ok.astype(float), starts)
+    e = _to_image(np.einsum("nij,nj->ni", rot[idx], a), p, top, scale) - dst
+    e2 = (e * e).sum(1)
+    e2[~ok] = np.inf
+    return rot, e2
+
+
+def _minimise(f, x0, step, iterations=150):
+    """Nelder-Mead minimum of f near x0."""
+    pts = [x0] + [x0 + step * e for e in np.eye(len(x0))]
+    vals = [f(x) for x in pts]
+    for _ in range(iterations):
+        order = np.argsort(vals)
+        pts, vals = [pts[k] for k in order], [vals[k] for k in order]
+        mid = np.mean(pts[:-1], axis=0)
+        xr = 2 * mid - pts[-1]
+        fr = f(xr)
+        if fr < vals[0]:
+            xe = 3 * mid - 2 * pts[-1]
+            fe = f(xe)
+            pts[-1], vals[-1] = (xe, fe) if fe < fr else (xr, fr)
+        elif fr < vals[-2]:
+            pts[-1], vals[-1] = xr, fr
+        else:
+            xc = (mid + pts[-1]) / 2
+            fc = f(xc)
+            if fc < vals[-1]:
+                pts[-1], vals[-1] = xc, fc
+            else:                              # shrink towards the best point
+                pts = [pts[0]] + [(x + pts[0]) / 2 for x in pts[1:]]
+                vals = [vals[0]] + [f(x) for x in pts[1:]]
+    return pts[int(np.argmin(vals))]
+
+
+def _stack(raw, tops):
+    """All pairs' matches in one array, with each pair's start and index."""
+    sizes = [len(s) for s, _ in raw]
+    return (np.vstack([s for s, _ in raw]), np.vstack([d for _, d in raw]),
+            np.repeat(tops, sizes), np.cumsum([0] + sizes[:-1]),
+            np.repeat(np.arange(len(raw)), sizes))
+
+
+def _calibrate(raw, tops, scale, px) -> np.ndarray:
+    """Camera tilt and lens distortion that best explain every pair.
+
+    raw: (src, dst) offsets per pair; tops: (R + h) / R per pair;
+    px: one decoded pixel in half-diagonals.
+    """
+    if len(raw) < 3:
+        return np.zeros(3)
+    steps = [max(1, len(s) // CAL_POINTS) for s, _ in raw]
+    src, dst, top, starts, idx = _stack(
+        [(s[::k], d[::k]) for (s, d), k in zip(raw, steps)], tops)
+    cap = (3 * FIT_PX * px) ** 2               # one bad match cannot dominate
+    limit = np.array([radians(MAX_TILT_DEG), radians(MAX_TILT_DEG), MAX_K1])
+
+    def cost(p):
+        if np.any(np.abs(p) > limit):
+            return np.inf
+        _, e2 = _errors(p, src, dst, top, starts, idx, scale)
+        return float(np.minimum(e2, cap).mean())
+
+    return _minimise(cost, np.zeros(3), np.array([radians(5), radians(5), 0.05]))
+
+
+def _arc(src, dst, top, p, scale, px) -> tuple[float, int] | None:
+    """Angle (radians) through which the ground below the ISS moved between
+    two photos, and the number of matches behind it, or None."""
+    top = np.full(len(src), top)
+    first = np.zeros(1, dtype=int)
+    for _ in range(2):                         # fit, drop poor matches, refit
+        _, e2 = _errors(p, src, dst, top, first, np.zeros(len(src), dtype=int), scale)
+        ok = e2 < (FIT_PX * px) ** 2
+        if ok.sum() < MIN_INLIERS:
+            return None
+        src, dst, top = src[ok], dst[ok], top[ok]
+    rot, _ = _errors(p, src, dst, top, first, np.zeros(len(src), dtype=int), scale)
+    n = rot[0][:, 2]                           # where the point below the ISS went
+    return atan2(hypot(n[0], n[1]), n[2]), len(src)
 
 
 # ---------------------------------------------------------------------------
@@ -145,67 +307,112 @@ def _inertial(m: float, lat: float | None) -> float:
     return u * COS_I + sqrt(max(m * m - u * u * (c2 - COS_I ** 2), 0.0))
 
 
-def _fit(steps) -> float | None:
-    """Pooled least-squares slope of position against time, in m/s.
+def _times(shots: list[Shot]) -> list[float]:
+    """EXIF capture times if every photo has one and they increase, else clock."""
+    exif = [s.exif for s in shots]
+    if all(t is not None for t in exif) and all(b > a for a, b in zip(exif, exif[1:])):
+        return exif
+    return [s.clock for s in shots]
 
-    steps: (t_a, t_b, orbital step m) per photo pair.
+
+def _speed(shots: list[Shot], pairs) -> float | None:
+    """Least-squares speed in m/s from all matched pairs.
+
+    pairs: (i, j, ground displacement m, inliers) between shots i < j.
     """
-    if not steps:
-        return None
-    v = [s / (tb - ta) for ta, tb, s in steps]
-    keep = [True] * len(v)
-    if len(v) >= 3:
-        m = median(v)
-        mad = median(abs(x - m) for x in v)
-        limit = max(OUTLIER_K * 1.4826 * mad, 0.01 * abs(m))  # never drop within 1 %
-        keep = [abs(x - m) <= limit for x in v]
-
-    # Chain consecutive good steps into segments of (t, x); a dropped or
-    # missing step starts a new segment with its own offset.
-    segments, last = [], None
-    for (ta, tb, s), ok in zip(steps, keep):
-        if not ok:
-            last = None
+    t = _times(shots)
+    rows = []                                   # (i, j, orbital step m, speed, weight)
+    for i, j, d, n in pairs:
+        dt = t[j] - t[i]
+        if dt <= 0:
             continue
-        if ta != last:
-            segments.append([(ta, 0.0)])
-        segments[-1].append((tb, segments[-1][-1][1] + s))
-        last = tb
+        a, b = shots[i], shots[j]
+        h = (a.altitude + b.altitude) / 2
+        lat = None if a.latitude is None or b.latitude is None else (a.latitude + b.latitude) / 2
+        v = _inertial(d / dt, lat) * (EARTH_RADIUS_M + h) / EARTH_RADIUS_M
+        rows.append((i, j, v * dt, v, n))
+    if not rows:
+        return None
+
+    if len(rows) >= 3:                          # drop bad matches
+        m = median(r[3] for r in rows)
+        mad = median(abs(r[3] - m) for r in rows)
+        limit = max(OUTLIER_K * 1.4826 * mad, 0.01 * abs(m))  # never drop within 1 %
+        rows = [r for r in rows if abs(r[3] - m) <= limit]
+
+    # Photos linked by pairs form groups; each group gets its own positions.
+    group = list(range(len(shots)))
+    def root(k):
+        while group[k] != k:
+            group[k] = group[group[k]]
+            k = group[k]
+        return k
+    for i, j, *_ in rows:
+        group[root(i)] = root(j)
+    members = {}
+    for k in sorted({k for r in rows for k in r[:2]}):
+        members.setdefault(root(k), []).append(k)
 
     sxx = sxy = 0.0
-    for seg in segments:
-        tm = sum(t for t, _ in seg) / len(seg)
-        xm = sum(x for _, x in seg) / len(seg)
-        for t, x in seg:
-            sxx += (t - tm) ** 2
-            sxy += (t - tm) * (x - xm)
+    for nodes in members.values():
+        col = {k: c for c, k in enumerate(nodes[1:])}       # first photo is x = 0
+        eqs = [r for r in rows if r[0] in nodes or r[1] in nodes]
+        A = np.zeros((len(eqs), len(col)))
+        y = np.empty(len(eqs))
+        for e, (i, j, s, _, n) in enumerate(eqs):
+            w = sqrt(n)
+            if j in col:
+                A[e, col[j]] = w
+            if i in col:
+                A[e, col[i]] = -w
+            y[e] = w * s
+        x = np.concatenate(([0.0], np.linalg.lstsq(A, y, rcond=None)[0]))
+        ts = np.array([t[k] for k in nodes])
+        tc, xc = ts - ts.mean(), x - x.mean()
+        sxx += float(tc @ tc)
+        sxy += float(tc @ xc)
     return sxy / sxx
 
 
 def estimate(frames: Iterable[Frame]) -> float | None:
-    """ISS speed in m/s from a stream of (photo, time, altitude, latitude)."""
-    steps, prev = [], None
-    for path, t, alt, lat in frames:
+    """ISS speed in m/s from a stream of photos."""
+    shots, raw, recent, geometry = [], [], [], None
+    for path, clock, exif, alt, lat in frames:
         try:
             f = features(path)
         except Exception:
             f = None
         if f is None:
             continue
-        if prev is not None:
-            fa, ta, ha, la = prev
+        j = len(shots)
+        shots.append(Shot(clock, exif, alt, lat))
+        if geometry is None:
+            centre = np.array(f.centre)
+            geometry = f.width, centre, hypot(*centre)   # half-diagonal, px
+        for i, fa in recent:
             try:
-                px = shift_px(fa, f)
+                found = match(fa, f)
             except Exception:
-                px = None
-            if px is not None and t > ta:
-                h, dt = (ha + alt) / 2, t - ta
-                d = px * gsd(f.width, h)                          # ground displacement
-                mid_lat = None if la is None or lat is None else (la + lat) / 2
-                v = _inertial(d / dt, mid_lat) * (EARTH_RADIUS_M + h) / EARTH_RADIUS_M
-                steps.append((ta, t, v * dt))                     # orbital step
-        prev = (f, t, alt, lat)
-    return _fit(steps)
+                found = None
+            if found is not None:
+                _, centre, half = geometry
+                raw.append((i, j, (found[0] - centre) / half, (found[1] - centre) / half))
+        recent = (recent + [(j, f)])[-MAX_GAP:]
+    if geometry is None:
+        return None
+
+    width, _, half = geometry
+    scale = half * SENSOR_WIDTH_MM / (width * FOCAL_LENGTH_MM)
+    tops = [(EARTH_RADIUS_M + (shots[i].altitude + shots[j].altitude) / 2) / EARTH_RADIUS_M
+            for i, j, _, _ in raw]
+    p = _calibrate([(src, dst) for _, _, src, dst in raw], tops, scale, 1 / half)
+    pairs = []
+    for (i, j, src, dst), top in zip(raw, tops):
+        found = _arc(src, dst, top, p, scale, 1 / half)
+        if found is not None:
+            angle, n = found
+            pairs.append((i, j, angle * EARTH_RADIUS_M, n))
+    return _speed(shots, pairs)
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +465,7 @@ def camera_frames(cam) -> Iterator[Frame]:
             cam.take_photo(path)
         except Exception:
             continue
-        yield (path, t, *position())
+        yield (path, t, _exif_time(path), *position())
 
 
 def _exif_time(path) -> float | None:
@@ -279,7 +486,7 @@ def file_frames(paths: Iterable) -> Iterator[Frame]:
     """Existing photos in time order (EXIF time, 1 s resolution at worst)."""
     timed = [(t, Path(p)) for p in paths if (t := _exif_time(p)) is not None]
     for t, p in sorted(timed):
-        yield p, t, ALTITUDE_M, None
+        yield p, t, t, ALTITUDE_M, None
 
 
 def run():
@@ -287,7 +494,7 @@ def run():
     frames = camera_frames(cam) if cam is not None else file_frames(Path().glob("*.jpg"))
     speed = estimate(frames)
     if speed is not None:
-        Path("result.txt").write_text(f"{speed / 1000:#.5g}\n")
+        Path("result.txt").write_text(f"{speed / 1000:#.5g}")
 
 
 run()
