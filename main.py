@@ -22,14 +22,16 @@ for the ISS ground speed v gives
 (about +0.29 km/s, ~4 % lost if ignored). The ISS flies on radius R + h at the
 same angular speed as its ground point, so v_iss = v (R + h) / R.
 
-On the Astro Pi it takes photos; elsewhere it analyses the *.jpg files next to
-it using their EXIF times. Writes result.txt (km/s, 5 significant figures) and
-returns a Result. No printing, no logging. Python 3.13.
+On the Astro Pi it takes photos; elsewhere it analyses the *.jpg files in the
+folder it runs from, using their EXIF times. Writes result.txt: the speed
+(km/s, 5 significant figures) on line 1, then the trajectory, i.e. the ISS
+position at each photo and the ground displacement of each photo pair.
+All paths are relative. No printing, no logging. Python 3.13.
 """
 
 from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
-from math import cos, hypot, nan, radians, sqrt
+from math import cos, degrees, hypot, radians, sqrt
 from pathlib import Path
 from statistics import median
 from time import monotonic, sleep
@@ -40,19 +42,16 @@ import numpy as np
 
 _T0 = monotonic()          # program start, for the hard deadline
 
-HERE = Path(__file__).parent.resolve()
-
 # Run schedule
 RUN_SECONDS = 540          # whole run from program start, rule: under 600 s
 PHOTO_EVERY = 15.0         # seconds between photos
 MAX_PHOTOS = 40            # rule: at most 42 images
 PHOTO_MARGIN = 20.0        # time kept for analysing the last photo
-USE_ORBIT = True           # astro_pi_orbit live altitude (fixes ~2.5 % error)
 
 # Camera and Earth
 FOCAL_LENGTH_MM = 5.0      # HQ camera with 5 mm lens
 SENSOR_WIDTH_MM = 6.287    # IMX477 active width: 4056 px * 1.55 um
-ALTITUDE_M = 420_000.0     # fallback when no live altitude is available
+ALTITUDE_M = 420_000.0     # used when astro_pi_orbit gives no live altitude
 EARTH_RADIUS_M = 6_371_000.0
 EARTH_OMEGA = 7.2921159e-5          # rad/s, sidereal rotation
 COS_I = cos(radians(51.64))         # ISS orbit inclination
@@ -76,14 +75,11 @@ _READ = {1: cv2.IMREAD_GRAYSCALE,
          4: cv2.IMREAD_REDUCED_GRAYSCALE_4,
          8: cv2.IMREAD_REDUCED_GRAYSCALE_8}[REDUCE] | cv2.IMREAD_IGNORE_ORIENTATION
 
-if hasattr(cv2, "SIFT_create"):
-    _detector = cv2.SIFT_create(nfeatures=N_FEATURES)
-    _matcher = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 4}, {"checks": 64})
-else:  # very old OpenCV
-    _detector = cv2.ORB_create(nfeatures=N_FEATURES)
-    _matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+_detector = cv2.SIFT_create(nfeatures=N_FEATURES)
+_matcher = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 4}, {"checks": 64})
 
-type Frame = tuple[Path, float, float, float | None]  # photo, time s, altitude m, latitude rad
+# photo, time s, altitude m, latitude rad, longitude rad
+type Frame = tuple[str | Path, float, float, float | None, float | None]
 
 
 class Features(NamedTuple):
@@ -91,13 +87,6 @@ class Features(NamedTuple):
     des: np.ndarray        # descriptors
     width: int             # decoded image width, pixels
     centre: tuple          # decoded image centre (x, y)
-
-
-class Result(NamedTuple):
-    speed_kms: float           # ISS orbital speed
-    uncertainty_kms: float     # 1-sigma standard error of the speed
-    displacement_km: float     # total ground displacement measured from photos
-    pairs: int                 # photo pairs used
 
 
 # ---------------------------------------------------------------------------
@@ -158,53 +147,54 @@ def _inertial(m: float, lat: float | None) -> float:
     return u * COS_I + sqrt(max(m * m - u * u * (c2 - COS_I ** 2), 0.0))
 
 
-def _fit(steps) -> Result | None:
-    """Pooled least-squares slope of position against time.
+def _fit(steps) -> tuple[float, list[bool]] | None:
+    """Pooled least-squares slope of position against time, in m/s, and
+    which steps were used (the rest are outliers).
 
-    steps: (t_a, t_b, orbital step m, ground displacement m) per photo pair.
+    steps: (t_a, t_b, orbital step m) per photo pair.
     """
     if not steps:
         return None
-    v = [s / (tb - ta) for ta, tb, s, _ in steps]
+    v = [s / (tb - ta) for ta, tb, s in steps]
     keep = [True] * len(v)
     if len(v) >= 3:
         m = median(v)
-        limit = OUTLIER_K * 1.4826 * median(abs(x - m) for x in v) or float("inf")
+        mad = median(abs(x - m) for x in v)
+        limit = max(OUTLIER_K * 1.4826 * mad, 0.01 * abs(m))  # never drop within 1 %
         keep = [abs(x - m) <= limit for x in v]
 
     # Chain consecutive good steps into segments of (t, x); a dropped or
     # missing step starts a new segment with its own offset.
-    segments, last, ground = [], None, 0.0
-    for (ta, tb, s, d), ok in zip(steps, keep):
+    segments, last = [], None
+    for (ta, tb, s), ok in zip(steps, keep):
         if not ok:
             last = None
             continue
-        ground += d
         if ta != last:
             segments.append([(ta, 0.0)])
         segments[-1].append((tb, segments[-1][-1][1] + s))
         last = tb
 
     sxx = sxy = 0.0
-    centred = []
     for seg in segments:
         tm = sum(t for t, _ in seg) / len(seg)
         xm = sum(x for _, x in seg) / len(seg)
         for t, x in seg:
-            centred.append((t - tm, x - xm))
             sxx += (t - tm) ** 2
             sxy += (t - tm) * (x - xm)
-    speed = sxy / sxx
-    dof = len(centred) - len(segments) - 1
-    sse = sum((x - speed * t) ** 2 for t, x in centred)
-    err = sqrt(sse / dof / sxx) if dof > 0 else nan
-    return Result(speed / 1000, err / 1000, ground / 1000, sum(keep))
+    return sxy / sxx, keep
 
 
-def estimate(frames: Iterable[Frame]) -> Result | None:
-    """Displacement and speed from a stream of (photo, time, altitude, latitude)."""
-    steps, prev = [], None
-    for path, t, alt, lat in frames:
+def estimate(frames: Iterable[Frame]):
+    """Speed and trajectory from a stream of frames.
+
+    Returns (speed m/s, photos, pairs, used) or None. photos are the frames;
+    pairs are (photo a, photo b, dt s, ground displacement m, orbital speed m/s);
+    used flags the pairs that entered the speed fit.
+    """
+    photos, pairs, steps, prev = [], [], [], None
+    for path, t, alt, lat, lon in frames:
+        photos.append((path, t, alt, lat, lon))
         try:
             f = features(path)
         except Exception:
@@ -212,40 +202,41 @@ def estimate(frames: Iterable[Frame]) -> Result | None:
         if f is None:
             continue
         if prev is not None:
-            fa, ta, ha, la = prev
+            fa, pa, ta, ha, la = prev
             try:
                 px = shift_px(fa, f)
             except Exception:
                 px = None
             if px is not None and t > ta:
                 h, dt = (ha + alt) / 2, t - ta
-                d = px * gsd(f.width, h)                          # displacement
+                d = px * gsd(f.width, h)                          # ground displacement
                 mid_lat = None if la is None or lat is None else (la + lat) / 2
                 v = _inertial(d / dt, mid_lat) * (EARTH_RADIUS_M + h) / EARTH_RADIUS_M
-                steps.append((ta, t, v * dt, d))                  # speed step
-        prev = (f, t, alt, lat)
-    return _fit(steps)
+                steps.append((ta, t, v * dt))                     # orbital step
+                pairs.append((pa, path, dt, d, v))
+        prev = (f, path, t, alt, lat)
+    fit = _fit(steps)
+    return None if fit is None else (fit[0], photos, pairs, fit[1])
 
 
 # ---------------------------------------------------------------------------
 # Photo sources
 # ---------------------------------------------------------------------------
 def _position():
-    """Live (altitude m, latitude rad) from astro_pi_orbit."""
+    """Live (altitude m, latitude rad, longitude rad) from astro_pi_orbit."""
     try:
-        if not USE_ORBIT:
-            raise ImportError
-        from astro_pi_orbit import ISS
-        iss = ISS() if isinstance(ISS, type) else ISS
+        from astro_pi_orbit import ISS   # a function returning the satellite
+        iss = ISS()
     except Exception:
-        return lambda: (ALTITUDE_M, None)
+        return lambda: (ALTITUDE_M, None, None)
 
     def live():
         try:
             p = iss.coordinates()
-            return float(p.elevation.m), float(p.latitude.radians)
+            return (float(p.elevation.m), float(p.latitude.radians),
+                    float(p.longitude.radians))
         except Exception:
-            return ALTITUDE_M, None
+            return ALTITUDE_M, None, None
     return live
 
 
@@ -273,10 +264,10 @@ def camera_frames(cam) -> Iterator[Frame]:
         wait = due - monotonic()
         if wait > 0:
             sleep(wait)
-        path = HERE / f"photo_{n:03d}.jpg"
+        path = f"photo_{n:03d}.jpg"
         t = monotonic()  # exposure starts here; JPEG saving after is variable
         try:
-            cam.take_photo(str(path))
+            cam.take_photo(path)
         except Exception:
             continue
         yield (path, t, *position())
@@ -300,25 +291,38 @@ def file_frames(paths: Iterable) -> Iterator[Frame]:
     """Existing photos in time order (EXIF time, 1 s resolution at worst)."""
     timed = [(t, Path(p)) for p in paths if (t := _exif_time(p)) is not None]
     for t, p in sorted(timed):
-        yield p, t, ALTITUDE_M, None
+        yield p, t, ALTITUDE_M, None, None
 
 
-def run(paths: Iterable | None = None) -> Result | None:
-    if paths is None:
-        cam = _camera()
-        frames = (camera_frames(cam) if cam is not None
-                  else file_frames(HERE.glob("*.jpg")))
-    else:
-        frames = file_frames(paths)
+def _deg(angle: float | None) -> str:
+    return "-" if angle is None else f"{degrees(angle):.4f}"
+
+
+def report(speed, photos, pairs, used) -> str:
+    """result.txt: the speed on line 1 (km/s, 5 significant figures), then the
+    trajectory. "-" means no live position was available."""
+    t0 = photos[0][1]
+    lines = [f"{speed / 1000:#.5g}", "",
+             "# ISS position at each photo",
+             "photo,time_s,latitude_deg,longitude_deg,altitude_km"]
+    for path, t, alt, lat, lon in photos:
+        lines.append(f"{Path(path).name},{t - t0:.2f},{_deg(lat)},{_deg(lon)},{alt / 1000:.3f}")
+    lines += ["", "# Measured ground displacement per photo pair",
+              "photo_a,photo_b,dt_s,displacement_km,speed_kms,used"]
+    for (a, b, dt, d, v), ok in zip(pairs, used):
+        lines.append(f"{Path(a).name},{Path(b).name},{dt:.2f},{d / 1000:.4f},"
+                     f"{v / 1000:.4f},{'yes' if ok else 'no'}")
+    lines += ["", f"# Total ground displacement: {sum(p[3] for p in pairs) / 1000:.3f} km"
+                  f" over {len(pairs)} pairs ({sum(used)} used for the speed)"]
+    return "\n".join(lines) + "\n"
+
+
+def run():
+    cam = _camera()
+    frames = camera_frames(cam) if cam is not None else file_frames(Path().glob("*.jpg"))
     result = estimate(frames)
     if result is not None:
-        (HERE / "result.txt").write_text(f"{result.speed_kms:.5g}\n")
-    return result
+        Path("result.txt").write_text(report(*result))
 
 
-if __name__ == "__main__":
-    try:
-        ok = run() is not None
-    except Exception:
-        ok = False
-    raise SystemExit(0 if ok else 1)
+run()
