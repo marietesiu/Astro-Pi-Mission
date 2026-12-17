@@ -37,30 +37,39 @@ at u = omega_E R cos(lat). With inclination i the track's angle to east obeys
 cos(psi) = cos(i) / cos(lat) (Clairaut); solving |v e_track - u e_east| = m
 for the ISS ground speed v gives
     v = omega_E R cos i + sqrt(m^2 - (omega_E R)^2 (cos^2 lat - cos^2 i))
-(about +0.29 km/s, ~4 % lost if ignored). The ISS flies on radius R + h at the
-same angular speed as its ground point, so v_iss = v (R + h) / R.
+(about +0.29 km/s, ~4 % lost if ignored). The latitude is not read from the
+orbit: cos^2 lat is replaced by its average over an orbit, (1 + cos^2 i) / 2,
+which is at most 5 m/s (0.07 %) off. The ISS flies on radius R + h at the same
+angular speed as its ground point, so v_iss = v (R + h) / R.
 
 Attitude comes only from the photos: the calibrated tilt is the camera's
 fixed pointing relative to the ground. The Sense HAT gyroscope is not used: on
 the ISS its noise (~0.002 rad/s) and bias exceed the orbital pitch rate it
 would have to measure (0.0011 rad/s), so h * omega would add ~1 km/s of error.
 
-10-second trajectory prediction (trajectory.csv). For each photo, the ISS is
-propagated PREDICT_SECONDS ahead by 4th-order Runge-Kutta integration of
+Inputs from astro_pi_orbit: only what cannot be measured or worked out, all
+in metres, all from one call, iss.coordinates():
+  - the ISS's height above the ground (elevation), which sets the photos'
+    scale; without it the program could only assume a height;
+  - the ISS's position (Earth-fixed x, y, z), for the trajectory check.
+The orbit's speed or velocity is never used.
+
+10-second trajectory check (trajectory.csv). The ISS position is read at each
+photo and again PREDICT_SECONDS later. The direction of travel comes from the
+previous reading and this one, put into a space-fixed frame by undoing the
+Earth's rotation (omega_E t). From the photo, the ISS is flown PREDICT_SECONDS
+ahead at the speed measured from the photos, by 4th-order Runge-Kutta
+integration of
     r'' = -mu r / |r|^3
-starting from the orbit's position and direction of travel at the photo and
-the speed measured from the photos. The orbit is then evaluated at exactly
-the photo's time + PREDICT_SECONDS (never "whenever the loop next looks"),
-and the distance between predicted and true positions is logged. A straight
-line would be ~430 m off after 10 s; RK4 matches the two-body motion exactly,
-so the error left is the speed error times 10 s (plus ~1 m the two-body model
-leaves out). The prediction uses the orbit library only for the start point
-and direction; the speed in result.txt never depends on it.
+and the prediction is compared with the position read PREDICT_SECONDS later.
+A straight line would be ~430 m off after 10 s; RK4 follows the curved orbit,
+so the error left is essentially the speed error times 10 s.
 
 On the Astro Pi it takes photos; elsewhere it analyses the *.jpg files in the
 folder it runs from, using their EXIF times. Writes result.txt (the speed in
-km/s, 5 significant figures, on one line) and trajectory.csv. All paths are
-relative. No printing, no logging. Python 3.13.
+km/s, 5 significant figures, on one line) and, when astro_pi_orbit is
+available, trajectory.csv. All paths are relative. No printing, no logging.
+Python 3.13.
 
 AI disclosure: this program was developed with the help of AI assistants.
 """
@@ -125,8 +134,8 @@ _READ = {1: cv2.IMREAD_GRAYSCALE,
 _detector = cv2.SIFT_create(nfeatures=N_FEATURES)
 _matcher = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 4}, {"checks": 64})
 
-# photo, clock time s, EXIF time s (or None), altitude m, latitude rad (or None)
-type Frame = tuple[str | Path, float, float | None, float, float | None]
+# photo, clock time s, EXIF time s (or None), altitude m
+type Frame = tuple[str | Path, float, float | None, float]
 
 
 class Features(NamedTuple):
@@ -140,7 +149,12 @@ class Shot(NamedTuple):
     clock: float           # monotonic time just before the photo, s
     exif: float | None     # camera capture time, s
     altitude: float        # m
-    latitude: float | None  # rad
+
+
+class Fix(NamedTuple):
+    time: float            # monotonic clock, s
+    altitude: float        # height above the ground (WGS84 ellipsoid), m
+    position: np.ndarray   # Earth-fixed x, y, z, m
 
 
 # ---------------------------------------------------------------------------
@@ -325,11 +339,11 @@ def _arc(src, dst, top, p, scale, px) -> tuple[float, int] | None:
 # ---------------------------------------------------------------------------
 # Speed
 # ---------------------------------------------------------------------------
-def _inertial(m: float, lat: float | None) -> float:
-    """Ground-track speed in space from the speed m seen against the ground."""
+def _inertial(m: float) -> float:
+    """Ground-track speed in space from the speed m seen against the ground
+    (cos^2 lat at its orbit average, so cos^2 lat - cos^2 i = sin^2 i / 2)."""
     u = EARTH_OMEGA * EARTH_RADIUS_M
-    c2 = cos(lat) ** 2 if lat is not None else (1 + COS_I ** 2) / 2  # mid value
-    return u * COS_I + sqrt(max(m * m - u * u * (c2 - COS_I ** 2), 0.0))
+    return u * COS_I + sqrt(max(m * m - u * u * (1 - COS_I ** 2) / 2, 0.0))
 
 
 def _times(shots: list[Shot]) -> list[float]:
@@ -351,10 +365,8 @@ def _speed(shots: list[Shot], pairs) -> float | None:
         dt = t[j] - t[i]
         if dt <= 0:
             continue
-        a, b = shots[i], shots[j]
-        h = (a.altitude + b.altitude) / 2
-        lat = None if a.latitude is None or b.latitude is None else (a.latitude + b.latitude) / 2
-        v = _inertial(d / dt, lat) * (EARTH_RADIUS_M + h) / EARTH_RADIUS_M
+        h = (shots[i].altitude + shots[j].altitude) / 2
+        v = _inertial(d / dt) * (EARTH_RADIUS_M + h) / EARTH_RADIUS_M
         rows.append((i, j, v * dt, v, n))
     if not rows:
         return None
@@ -402,7 +414,7 @@ def _speed(shots: list[Shot], pairs) -> float | None:
 def estimate(frames: Iterable[Frame]) -> float | None:
     """ISS speed in m/s from a stream of photos."""
     shots, raw, recent, geometry = [], [], [], None
-    for path, clock, exif, alt, lat in frames:
+    for path, clock, exif, alt in frames:
         try:
             f = features(path)
         except Exception:
@@ -410,7 +422,7 @@ def estimate(frames: Iterable[Frame]) -> float | None:
         if f is None:
             continue
         j = len(shots)
-        shots.append(Shot(clock, exif, alt, lat))
+        shots.append(Shot(clock, exif, alt))
         if geometry is None:
             centre = np.array(f.centre)
             geometry = f.width, centre, hypot(*centre)   # half-diagonal, px
@@ -443,34 +455,25 @@ def estimate(frames: Iterable[Frame]) -> float | None:
 # ---------------------------------------------------------------------------
 # Photo sources
 # ---------------------------------------------------------------------------
-def _orbit():
-    """(ISS, timescale, position-at-time function) from astro_pi_orbit, or None.
-
-    In the online editor the ISS is replayed: its at() ignores the time it is
-    given and returns the replay's current position. skyfield's own
-    EarthSatellite.at always honours the time, in the editor and on the ISS.
-    """
+def _iss():
+    """The ISS from astro_pi_orbit, or None."""
     try:
         from astro_pi_orbit import ISS   # a function returning the satellite
-        from skyfield.api import EarthSatellite, load
-        return ISS(), load.timescale(), EarthSatellite.at
+        return ISS()
     except Exception:
         return None
 
 
-def _fix(orbit):
-    """Live (altitude m, latitude rad, orbit time) of the ISS now. The orbit
-    time is the replay's time in the online editor."""
-    alt, lat, when = ALTITUDE_M, None, None
-    if orbit is not None:
-        iss, ts, _ = orbit
-        try:
-            p = iss.coordinates()
-            alt, lat = float(p.elevation.m), float(p.latitude.radians)
-            when = iss.at(ts.now()).t
-        except Exception:
-            pass
-    return alt, lat, when
+def _fix(iss) -> Fix | None:
+    """Where the ISS is now (metres), or None."""
+    if iss is None:
+        return None
+    try:
+        t = monotonic()
+        p = iss.coordinates()
+        return Fix(t, float(p.elevation.m), np.array(p.itrs_xyz.m, dtype=float))
+    except Exception:
+        return None
 
 
 def _camera():
@@ -481,14 +484,17 @@ def _camera():
         return None
 
 
-def camera_frames(cam, orbit, taken: list) -> Iterator[Frame]:
+def camera_frames(cam, iss, checks: list) -> Iterator[Frame]:
     """Photos on a fixed schedule; each is analysed while waiting for the next.
 
     Uses the real clock from program start, so slow analysis can never push
-    the run past RUN_SECONDS. Appends (photo, orbit time) to taken.
+    the run past RUN_SECONDS. The ISS position is read at each photo and
+    again PREDICT_SECONDS later; (photo, fix before, fix at the photo, fix
+    later) is appended to checks.
     """
     last_shot = _T0 + RUN_SECONDS - PHOTO_MARGIN
     first = monotonic()
+    before = None                  # latest fix before this photo
     for n in range(MAX_PHOTOS):
         due = max(first + n * PHOTO_EVERY, monotonic())
         if due > last_shot:
@@ -502,9 +508,18 @@ def camera_frames(cam, orbit, taken: list) -> Iterator[Frame]:
             cam.take_photo(path)
         except Exception:
             continue
-        alt, lat, when = _fix(orbit)
-        taken.append((path, when))
-        yield path, t, _exif_time(path), alt, lat
+        now = _fix(iss)
+        yield path, t, _exif_time(path), now.altitude if now is not None else ALTITUDE_M
+        if now is None:
+            continue
+        # the photo has been analysed; now the reading PREDICT_SECONDS later
+        later = None
+        if now.time + PREDICT_SECONDS <= last_shot:
+            sleep(max(now.time + PREDICT_SECONDS - monotonic(), 0.0))
+            later = _fix(iss)
+        if before is not None and later is not None:
+            checks.append((path, before, now, later))
+        before = later if later is not None else now
 
 
 def _exif_time(path) -> float | None:
@@ -525,77 +540,73 @@ def file_frames(paths: Iterable) -> Iterator[Frame]:
     """Existing photos in time order (EXIF time, 1 s resolution at worst)."""
     timed = [(t, Path(p)) for p in paths if (t := _exif_time(p)) is not None]
     for t, p in sorted(timed):
-        yield p, t, t, ALTITUDE_M, None
+        yield p, t, t, ALTITUDE_M
 
 
 # ---------------------------------------------------------------------------
 # 10-second trajectory prediction
 # ---------------------------------------------------------------------------
+def _gravity(r):
+    """Two-body acceleration -mu r / |r|^3, m/s^2."""
+    return -MU_EARTH * r / np.linalg.norm(r) ** 3
+
+
 def _rk4(r, v, seconds: float, steps: int = 10):
-    """Position after `seconds` of two-body motion r'' = -mu r / |r|^3
-    (4th-order Runge-Kutta; m and m/s)."""
-    def acc(x):
-        return -MU_EARTH * x / np.linalg.norm(x) ** 3
+    """Position after `seconds` of two-body motion (4th-order Runge-Kutta)."""
     h = seconds / steps
     for _ in range(steps):
-        k1r, k1v = v, acc(r)
-        k2r, k2v = v + h / 2 * k1v, acc(r + h / 2 * k1r)
-        k3r, k3v = v + h / 2 * k2v, acc(r + h / 2 * k2r)
-        k4r, k4v = v + h * k3v, acc(r + h * k3r)
+        k1r, k1v = v, _gravity(r)
+        k2r, k2v = v + h / 2 * k1v, _gravity(r + h / 2 * k1r)
+        k3r, k3v = v + h / 2 * k2v, _gravity(r + h / 2 * k2r)
+        k4r, k4v = v + h * k3v, _gravity(r + h * k3r)
         r = r + h / 6 * (k1r + 2 * k2r + 2 * k3r + k4r)
         v = v + h / 6 * (k1v + 2 * k2v + 2 * k3v + k4v)
     return r
 
 
-def trajectory(orbit, taken, speed: float) -> list[list]:
-    """Rows of trajectory.csv: where the ISS is at each photo, where the
-    photo-measured speed predicts it will be PREDICT_SECONDS later, and where
-    the orbit says it really is at exactly that time."""
-    from skyfield.api import wgs84
-    from skyfield.constants import AU_M
-    from skyfield.positionlib import Geocentric
-    iss, ts, at = orbit
+def _turn(x, angle: float):
+    """x turned by angle (rad) about the Earth's axis (z)."""
+    c, s = cos(angle), sin(angle)
+    return np.array([c * x[0] - s * x[1], s * x[0] + c * x[1], x[2]])
 
-    def latlon(r, t):
-        lat, lon = wgs84.latlon_of(Geocentric(r / AU_M, t=t))
-        return round(float(lat.degrees), 4), round(float(lon.degrees), 4)
 
-    rows = [["photo", "utc", "latitude", "longitude", "altitude_km",
-             "predicted_latitude", "predicted_longitude", "true_latitude", "true_longitude",
-             "predicted_distance_km", "true_distance_km", "prediction_error_m"]]
-    for path, t in taken:
-        if t is None:
-            continue
-        now = at(iss, t)
-        later = ts.tt_jd(t.tt + PREDICT_SECONDS / 86400)
-        r0, v0 = now.position.m, now.velocity.m_per_s
-        r1 = at(iss, later).position.m
-        guess = _rk4(r0, speed * v0 / np.linalg.norm(v0), PREDICT_SECONDS)
-        rows.append([path, t.utc_iso(), *latlon(r0, t), round(float(wgs84.height_of(now).km), 3),
-                     *latlon(guess, later), *latlon(r1, later),
-                     round(speed * PREDICT_SECONDS / 1000, 3),
-                     round(float(np.linalg.norm(r1 - r0)) / 1000, 3),
-                     round(float(np.linalg.norm(guess - r1)), 1)])
+def trajectory(checks, speed: float) -> list[list]:
+    """Rows of trajectory.csv: where the photo-measured speed predicts the ISS
+    will be PREDICT_SECONDS after each photo, where it really was, and the
+    distance between the two (all Earth-fixed, metres).
+
+    Space-fixed frame: the Earth-fixed axes at the photo. An earlier reading
+    is turned back by the Earth's rotation since then; the prediction is
+    turned back by the rotation until the later reading.
+    """
+    rows = [["photo", "seconds_ahead",
+             "predicted_x_m", "predicted_y_m", "predicted_z_m",
+             "actual_x_m", "actual_y_m", "actual_z_m", "error_m"]]
+    for path, before, now, later in checks:
+        back, ahead = now.time - before.time, later.time - now.time
+        r0 = now.position
+        # direction of travel at the photo, from the readings: r(t - back) =
+        # r - v back + g back^2 / 2  =>  v = (r - r(t - back)) / back + g back / 2
+        v = (r0 - _turn(before.position, -EARTH_OMEGA * back)) / back + _gravity(r0) * back / 2
+        guess = _turn(_rk4(r0, speed * v / np.linalg.norm(v), ahead), -EARTH_OMEGA * ahead)
+        rows.append([path, round(ahead, 3),
+                     *(round(float(c), 1) for c in guess),
+                     *(round(float(c), 1) for c in later.position),
+                     round(float(np.linalg.norm(guess - later.position)), 1)])
     return rows
 
 
 def run():
-    cam, taken = _camera(), []
-    orbit = _orbit() if cam is not None else None
-    frames = (camera_frames(cam, orbit, taken) if cam is not None
+    cam, checks = _camera(), []
+    frames = (camera_frames(cam, _iss(), checks) if cam is not None
               else file_frames(Path().glob("*.jpg")))
     speed = estimate(frames)
     if speed is None:
         return
     Path("result.txt").write_text(f"{speed / 1000:#.5g}")
-    if orbit is None:
-        return
-    try:                       # extra output: it must never turn a good run into a crash
-        rows = trajectory(orbit, taken, speed)
-    except Exception:
-        return
-    with open("trajectory.csv", "w", newline="") as f:
-        csv.writer(f).writerows(rows)
+    if checks:
+        with open("trajectory.csv", "w", newline="") as f:
+            csv.writer(f).writerows(trajectory(checks, speed))
 
 
 run()
